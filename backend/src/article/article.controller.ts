@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { User } from '../user/user.decorator';
 import { IArticleRO, IArticlesRO, ICommentsRO } from './article.interface';
 import { ArticleService } from './article.service';
-import { CreateArticleDto, CreateCommentDto } from './dto';
+import { CreateArticleDto, CreateCommentDto, UpdateArticleDto } from './dto';
 
 @ApiBearerAuth()
 @ApiTags('articles')
@@ -51,7 +51,7 @@ export class ArticleController {
   async update(
     @User('id') user: number,
     @Param() params: Record<string, string>,
-    @Body('article') articleData: CreateArticleDto,
+    @Body('article') articleData: UpdateArticleDto,
   ) {
     return this.articleService.update(+user, params.slug, articleData);
   }
@@ -99,5 +99,29 @@ export class ArticleController {
   @Delete(':slug/favorite')
   async unFavorite(@User('id') userId: number, @Param('slug') slug: string) {
     return this.articleService.unFavorite(userId, slug);
+  }
+
+  @ApiOperation({ summary: 'Acquire or refresh edit lock' })
+  @ApiResponse({ status: 200, description: 'Lock acquired or refreshed.' })
+  @ApiResponse({ status: 423, description: 'Article is locked by another user.' })
+  @Post(':slug/lock')
+  async lock(@User('id') userId: number, @Param('slug') slug: string) {
+    return this.articleService.lock(userId, slug);
+  }
+
+  @ApiOperation({ summary: 'Heartbeat to keep edit lock alive' })
+  @ApiResponse({ status: 200, description: 'Lock heartbeat accepted.' })
+  @ApiResponse({ status: 409, description: 'No active lock owned by the user.' })
+  @ApiResponse({ status: 423, description: 'Article is locked by another user.' })
+  @Post(':slug/heartbeat')
+  async heartbeat(@User('id') userId: number, @Param('slug') slug: string) {
+    return this.articleService.heartbeat(userId, slug);
+  }
+
+  @ApiOperation({ summary: 'Release edit lock' })
+  @ApiResponse({ status: 200, description: 'Lock released (idempotent).' })
+  @Post(':slug/unlock')
+  async unlock(@User('id') userId: number, @Param('slug') slug: string) {
+    return this.articleService.unlock(userId, slug);
   }
 }

@@ -6,6 +6,9 @@ import { GenericErrors } from '../../types/error';
 export interface EditorState {
   article: ArticleForEditor;
   tag: string;
+  coAuthorsText: string; // BASIC input (comma-separated emails)
+  selectedCoAuthorIds: number[]; // ADVANCED multi-select
+  locked: boolean; // disable editor when locked by someone else
   submitting: boolean;
   errors: GenericErrors;
   loading: boolean;
@@ -14,6 +17,9 @@ export interface EditorState {
 const initialState: EditorState = {
   article: { title: '', body: '', tagList: [], description: '' },
   tag: '',
+  coAuthorsText: '',
+  selectedCoAuthorIds: [],
+  locked: false,
   submitting: false,
   errors: {},
   loading: true,
@@ -26,14 +32,21 @@ const slice = createSlice({
     initializeEditor: () => initialState,
     updateField: (
       state,
-      { payload: { name, value } }: PayloadAction<{ name: keyof EditorState['article'] | 'tag'; value: string }>,
+      {
+        payload: { name, value },
+      }: PayloadAction<{ name: keyof EditorState['article'] | 'tag' | 'coAuthorsText'; value: string }>,
     ) => {
       if (name === 'tag') {
         state.tag = value;
         return;
       }
-
+      if (name === 'coAuthorsText') {
+        state.coAuthorsText = value;
+        return;
+      }
       if (name !== 'tagList') {
+        // Assign primitive field of article
+        // @ts-expect-error dynamic key assignment
         state.article[name] = value;
       }
     },
@@ -57,10 +70,29 @@ const slice = createSlice({
       state.article = article;
       state.loading = false;
     },
+    setSelectedCoAuthorIds: (state, { payload: ids }: PayloadAction<number[]>) => {
+      state.selectedCoAuthorIds = ids;
+    },
+    setLocked: (state, { payload }: PayloadAction<boolean>) => {
+      state.locked = payload;
+    },
+    setCoAuthorsText: (state, { payload }: PayloadAction<string>) => {
+      state.coAuthorsText = payload;
+    },
   },
 });
 
-export const { initializeEditor, updateField, startSubmitting, addTag, removeTag, updateErrors, loadArticle } =
-  slice.actions;
+export const {
+  initializeEditor,
+  updateField,
+  startSubmitting,
+  addTag,
+  removeTag,
+  updateErrors,
+  loadArticle,
+  setSelectedCoAuthorIds,
+  setLocked,
+  setCoAuthorsText,
+} = slice.actions;
 
 export default slice.reducer;

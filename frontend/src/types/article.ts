@@ -42,6 +42,9 @@ export interface ArticleForEditor {
   description: string;
   body: string;
   tagList: string[];
+  // Optional fields for co-authors
+  coAuthorEmails?: string[];
+  coAuthorIds?: number[];
 }
 
 export interface ArticlesFilters {

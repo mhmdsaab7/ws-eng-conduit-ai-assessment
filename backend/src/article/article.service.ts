@@ -1,13 +1,14 @@
 import { EntityManager, QueryOrder, wrap } from '@mikro-orm/core';
 import { EntityRepository } from '@mikro-orm/mysql';
 import { InjectRepository } from '@mikro-orm/nestjs';
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, HttpException, HttpStatus, Injectable } from '@nestjs/common';
 
 import { User } from '../user/user.entity';
 import { Article } from './article.entity';
 import { IArticleRO, IArticlesRO, ICommentsRO } from './article.interface';
 import { Comment } from './comment.entity';
-import { CreateArticleDto, CreateCommentDto } from './dto';
+import { ArticleLock } from './article-lock.entity';
+import { CreateArticleDto, CreateCommentDto, UpdateArticleDto } from './dto';
 
 @Injectable()
 export class ArticleService {
@@ -19,6 +20,8 @@ export class ArticleService {
     private readonly commentRepository: EntityRepository<Comment>,
     @InjectRepository(User)
     private readonly userRepository: EntityRepository<User>,
+    @InjectRepository(ArticleLock)
+    private readonly lockRepository: EntityRepository<ArticleLock>,
   ) {}
 
   async findAll(userId: number, query: Record<string, string>): Promise<IArticlesRO> {
@@ -149,28 +152,153 @@ export class ArticleService {
   }
 
   async create(userId: number, dto: CreateArticleDto) {
-    const user = await this.userRepository.findOne(
+    const user = await this.userRepository.findOneOrFail(
       { id: userId },
       { populate: ['followers', 'favorites', 'articles'] },
     );
-    const article = new Article(user!, dto.title, dto.description, dto.body);
-    article.tagList.push(...dto.tagList);
-    user?.articles.add(article);
-    await this.em.flush();
 
-    return { article: article.toJSON(user!) };
+    const article = new Article(user, dto.title, dto.description, dto.body);
+    article.tagList.push(...(dto.tagList || []));
+    user.articles.add(article);
+
+    // Resolve co-authors (ids preferred over emails)
+    const coAuthors = await this.resolveCoAuthors(dto, user.id);
+    if (coAuthors.length) {
+      for (const u of coAuthors) {
+        article.coAuthors.add(u);
+      }
+    }
+
+    await this.em.flush();
+    return { article: article.toJSON(user) };
   }
 
-  async update(userId: number, slug: string, articleData: Partial<Article>): Promise<IArticleRO> {
-    const user = await this.userRepository.findOne(
+  async update(userId: number, slug: string, articleData: UpdateArticleDto): Promise<IArticleRO> {
+    const user = await this.userRepository.findOneOrFail(
       { id: userId },
       { populate: ['followers', 'favorites', 'articles'] },
     );
-    const article = await this.articleRepository.findOne({ slug }, { populate: ['author'] });
-    wrap(article).assign(articleData);
-    await this.em.flush();
+    const article = await this.articleRepository.findOneOrFail(
+      { slug },
+      { populate: ['author', 'coAuthors'] },
+    );
 
-    return { article: article!.toJSON(user!) };
+    // Lock check: if another user holds an active lock, reject
+    const existingLock = await this.lockRepository.findOne({ article: article.id }, { populate: ['lockedBy'] });
+    if (existingLock && this.isLockActive(existingLock) && existingLock.lockedBy.id !== user.id) {
+      throw new HttpException('Article is locked by another user', 423);
+    }
+
+    // Authorization: only author or co-author may edit
+    const isAuthor = article.author.id === user.id;
+    const isCoAuthor = article.coAuthors.isInitialized() ? article.coAuthors.contains(user) : false;
+    if (!isAuthor && !isCoAuthor) {
+      throw new ForbiddenException('You are not allowed to edit this article');
+    }
+
+    // Assign primitive fields
+    const { coAuthorIds, coAuthorEmails, ...rest } = articleData || {};
+    wrap(article).assign(rest);
+
+    // Recompute co-authors if provided
+    if ((coAuthorIds && coAuthorIds.length) || (coAuthorEmails && coAuthorEmails.length)) {
+      const resolved = await this.resolveCoAuthors({ coAuthorIds, coAuthorEmails } as CreateArticleDto, article.author.id);
+      article.coAuthors.removeAll();
+      if (resolved.length) {
+        for (const u of resolved) {
+          article.coAuthors.add(u);
+        }
+      }
+    }
+
+    await this.em.flush();
+    return { article: article.toJSON(user) };
+  }
+
+  private async resolveCoAuthors(
+    dto: { coAuthorIds?: number[]; coAuthorEmails?: string[] },
+    authorId: number,
+  ): Promise<User[]> {
+    // Prefer IDs if provided
+    let users: User[] = [];
+    if (dto.coAuthorIds && dto.coAuthorIds.length) {
+      const uniqueIds = Array.from(new Set(dto.coAuthorIds)).filter((id) => id !== authorId);
+      if (uniqueIds.length) {
+        users = await this.userRepository.find({ id: { $in: uniqueIds } });
+      }
+    } else if (dto.coAuthorEmails && dto.coAuthorEmails.length) {
+      const emails = Array.from(
+        new Set(
+          dto.coAuthorEmails
+            .map((e) => (e || '').trim())
+            .filter((e) => !!e),
+        ),
+      );
+      if (emails.length) {
+        users = await this.userRepository.find({ email: { $in: emails } });
+        users = users.filter((u) => u.id !== authorId);
+      }
+    }
+    // Deduplicate by id
+    const byId = new Map<number, User>();
+    for (const u of users) byId.set(u.id, u);
+    return Array.from(byId.values());
+  }
+
+  private isLockActive(lock: ArticleLock): boolean {
+    const now = Date.now();
+    return now - new Date(lock.lastSeenAt).getTime() < 5 * 60 * 1000; // 5 minutes
+  }
+
+  async lock(userId: number, slug: string) {
+    const article = await this.articleRepository.findOneOrFail({ slug }, { populate: ['author'] });
+    let lock = await this.lockRepository.findOne({ article: article.id }, { populate: ['lockedBy'] });
+    const now = new Date();
+
+    if (!lock) {
+      const user = await this.userRepository.findOneOrFail(userId);
+      lock = this.lockRepository.create({ article, lockedBy: user, createdAt: now, lastSeenAt: now });
+      await this.em.persistAndFlush(lock);
+      return { ok: true };
+    }
+
+    if (lock.lockedBy.id === userId || !this.isLockActive(lock)) {
+      if (lock.lockedBy.id !== userId) {
+        const user = await this.userRepository.findOneOrFail(userId);
+        lock.lockedBy = user;
+        lock.createdAt = now;
+      }
+      lock.lastSeenAt = now;
+      await this.em.flush();
+      return { ok: true };
+    }
+
+    throw new HttpException('Article is locked by another user', 423);
+  }
+
+  async heartbeat(userId: number, slug: string) {
+    const article = await this.articleRepository.findOneOrFail({ slug });
+    const lock = await this.lockRepository.findOne({ article: article.id }, { populate: ['lockedBy'] });
+    if (!lock) {
+      throw new HttpException('No active lock', HttpStatus.CONFLICT);
+    }
+    if (lock.lockedBy.id !== userId) {
+      throw new HttpException('Article is locked by another user', 423);
+    }
+    lock.lastSeenAt = new Date();
+    await this.em.flush();
+    return { ok: true };
+  }
+
+  async unlock(userId: number, slug: string) {
+    const article = await this.articleRepository.findOneOrFail({ slug });
+    const lock = await this.lockRepository.findOne({ article: article.id }, { populate: ['lockedBy'] });
+    if (lock && lock.lockedBy.id === userId) {
+      await this.em.removeAndFlush(lock);
+      return { ok: true };
+    }
+    // Idempotent
+    return { ok: true };
   }
 
   async delete(slug: string) {

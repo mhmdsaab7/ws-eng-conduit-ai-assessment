@@ -3,6 +3,7 @@ import {
   Collection,
   Entity,
   EntityDTO,
+  ManyToMany,
   ManyToOne,
   OneToMany,
   PrimaryKey,
@@ -42,6 +43,9 @@ export class Article {
 
   @ManyToOne(() => User, { fieldName: 'author_id' })
   author: User;
+
+  @ManyToMany({ entity: () => User, owner: true, pivotTable: 'article_to_coauthor', joinColumn: 'article_id', inverseJoinColumn: 'user_id', hidden: true })
+  coAuthors = new Collection<User>(this);
 
   @OneToMany(() => Comment, (comment) => comment.article, { eager: true, orphanRemoval: true })
   comments = new Collection<Comment>(this);
